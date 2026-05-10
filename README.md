@@ -23,6 +23,21 @@ cp .env.example .env       # edit if your endpoint/deployment differ
 az login                   # DefaultAzureCredential picks this up
 ```
 
+### `.env`
+
+```env
+# Mock ServiceNow
+SERVICENOW_BASE_URL=http://localhost:8001
+
+# Azure AI Foundry — vinex22-sandbox project, gpt-5.4 deployment
+AZURE_OPENAI_ENDPOINT=https://foundry-multimodel.cognitiveservices.azure.com/
+AZURE_OPENAI_DEPLOYMENT=gpt-5.4
+AZURE_OPENAI_API_VERSION=2024-10-21
+```
+
+No secrets here — auth is via `DefaultAzureCredential` (Entra ID), so an
+`az login` is the only credential the agent needs.
+
 ## Run
 
 Two terminals.

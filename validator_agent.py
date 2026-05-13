@@ -1,341 +1,309 @@
-"""Validator agent — plan, execute, and verdict.
+"""Validator agent — fetch the ticket and the evidence, hand it to the LLM,
+let the LLM write the entire Markdown report (including all tables).
 
-Given a ServiceNow change number:
-  1. Fetch the ticket from the mock ServiceNow API.
-  2. Ask gpt-5.4 (Azure AI Foundry) to read the natural-language ticket and
-     produce a structured list of READ-ONLY validation commands.
-  3. Execute each command locally (with a safety filter), capture output.
-  4. Send results back to gpt-5.4 for a final verdict (PASS / PARTIAL / FAIL)
-     with per-check status and reasoning.
+Pipeline:
+  1. Fetch the ServiceNow ticket (mock or real).
+  2. Pull the requester's Azure Activity Log slice for the change window.
+  3. Compute candidate resource groups from the ticket + activity, then run
+     ONE Azure Resource Graph inventory query against them.
+  4. Ask the LLM to produce a complete Markdown audit report — verdict,
+     executive summary, three sections (Expected / Missing / Extra),
+     recommended actions, timing, and evidence tables. The LLM may ask for
+     up to 5 read-only ARG follow-up queries; if it does, we run them and
+     call the LLM one more time for the final report.
+  5. Save the Markdown to ./reports/ and pretty-print it to the terminal.
 
-Auth: DefaultAzureCredential (no API keys). Run `az login` first.
-
-Usage:
-    python validator_agent.py CHG0030001              # plan + execute + verdict
-    python validator_agent.py CHG0030001 --plan-only  # just show the plan
-    python validator_agent.py CHG0030001 --dry-run    # show plan + safety check
+Auth: AzureCliCredential (no API keys). Run `az login` first.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import re
-import shlex
+import shutil
 import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
-from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from azure.identity import AzureCliCredential, get_bearer_token_provider
 from dotenv import load_dotenv
 from openai import AzureOpenAI
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.table import Table
+
+from servicenow_source import ServiceNowConfig, add_source_arg, resolve_servicenow
 
 load_dotenv()
 console = Console()
 
 
 # ---------------------------------------------------------------------------
-# 1. Fetch ticket from mock ServiceNow
+# ServiceNow
 # ---------------------------------------------------------------------------
 
-def fetch_ticket(number: str) -> dict:
-    base = os.environ.get("SERVICENOW_BASE_URL", "http://localhost:8001")
-    url = f"{base}/api/now/table/change_request/{number}"
-    r = httpx.get(url, timeout=15.0)
+def fetch_ticket(number: str, sn: ServiceNowConfig) -> dict:
+    """GET a change_request by `number` from the chosen source."""
+    base = f"{sn.base_url}/api/now/table/change_request"
+    if sn.source == "mock":
+        r = httpx.get(f"{base}/{number}", auth=sn.auth, timeout=20.0)
+        r.raise_for_status()
+        return r.json()["result"]
+    params = {
+        "sysparm_query":                  f"number={number}",
+        "sysparm_display_value":          "true",
+        "sysparm_exclude_reference_link": "true",
+        "sysparm_limit":                  "1",
+    }
+    r = httpx.get(base, params=params, auth=sn.auth, timeout=20.0)
     r.raise_for_status()
-    return r.json()["result"]
+    rows = r.json().get("result", [])
+    if not rows:
+        raise RuntimeError(f"No change_request {number!r} on {sn.base_url}")
+    return rows[0]
 
 
 # ---------------------------------------------------------------------------
-# 2. Plan: ask gpt-5.4 for validation commands
+# Azure CLI helpers
 # ---------------------------------------------------------------------------
 
-PLAN_SYSTEM = """\
-You are an Azure change-validation planner.
-
-Input: a ServiceNow change_request ticket as JSON (with free-text fields like
-short_description, description, implementation_plan, backout_plan).
-
-Output: a JSON object with two keys:
-  - "summary": one short sentence describing what the change is supposed to do.
-  - "checks":  an array of validation steps. Each step has:
-       "title":       short human title
-       "intent":      what evidence this check produces
-       "command":     a single read-only shell command (prefer `az ... -o json`)
-       "expected":    string describing how to interpret success
-       "category":    one of "existence", "configuration", "rbac", "network",
-                      "secret", "audit"
-
-Rules:
-  - Read-only commands ONLY. No create/update/delete. Use `az ... show`,
-    `list`, `monitor activity-log list`, `role assignment list`, etc.
-  - Cover EVERY concrete claim in the ticket.
-  - If the ticket mentions a time window (start_date/end_date), use it when
-    querying the activity log.
-  - Quote string values in commands. Use the requester email when filtering
-    activity log by caller.
-  - For Azure Activity Log queries, query at SUBSCRIPTION scope and filter
-    with --query JMESPath. Do NOT pass `--resource-group` for resource-group
-    *creation* events (the RG didn't exist when it was created, so the event
-    is recorded at subscription scope and `--resource-group` would drop it).
-    Pattern:
-        az monitor activity-log list \
-          --start-time "<start>" --end-time "<end>" \
-          --caller "<email>" \
-          --query "[?resourceGroupName=='<rg>' && operationName.value=='Microsoft.Resources/subscriptions/resourcegroups/write']" \
-          -o json
-  - Output STRICT JSON. No prose, no markdown fences.
-"""
-
-
-def _openai_client() -> tuple[AzureOpenAI, str]:
-    endpoint = os.environ["AZURE_OPENAI_ENDPOINT"]
-    deployment = os.environ["AZURE_OPENAI_DEPLOYMENT"]
-    api_version = os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21")
-    token_provider = get_bearer_token_provider(
-        DefaultAzureCredential(),
-        "https://cognitiveservices.azure.com/.default",
-    )
-    client = AzureOpenAI(
-        azure_endpoint=endpoint,
-        api_version=api_version,
-        azure_ad_token_provider=token_provider,
-    )
-    return client, deployment
-
-
-def plan_validation(ticket: dict) -> dict:
-    client, deployment = _openai_client()
-    response = client.chat.completions.create(
-        model=deployment,
-        messages=[
-            {"role": "system", "content": PLAN_SYSTEM},
-            {
-                "role": "user",
-                "content": (
-                    "Ticket JSON:\n```json\n"
-                    + json.dumps(ticket, indent=2)
-                    + "\n```\nProduce the validation plan."
-                ),
-            },
-        ],
-        response_format={"type": "json_object"},
-    )
-    return json.loads(response.choices[0].message.content or "{}")
-
-
-# ---------------------------------------------------------------------------
-# 3. Execute commands safely
-# ---------------------------------------------------------------------------
-
-# Allow only these top-level commands. Anything else is refused.
-_ALLOWED_PROGRAMS = {"az"}
-
-# Reject any token that looks mutating, even if the program is allowed.
-_FORBIDDEN_TOKEN = re.compile(
-    r"\b(create|delete|update|add|remove|deploy|grant|revoke|"
-    r"assign|reset|restart|stop|enable|disable|purge|recover|"
-    r"rotate|put|post|patch|set-)\b",
-    re.IGNORECASE,
+_ACTIVITY_QUERY = (
+    "[].{time:eventTimestamp, caller:caller,"
+    " op:operationName.localizedValue, opValue:operationName.value,"
+    " resourceId:resourceId, resourceGroup:resourceGroupName,"
+    " resourceType:resourceType.value,"
+    " status:status.value, subStatus:subStatus.value,"
+    " action:authorization.action}"
 )
 
 
-def is_safe(command: str) -> tuple[bool, str]:
-    """Reject anything we wouldn't want the LLM to execute."""
-    cmd = command.strip()
-    if not cmd:
-        return False, "empty command"
-    for bad in [";", "&&", "||", "|", "`", "$(", ">", ">>", "<", "\n"]:
-        if bad in cmd:
-            return False, f"shell metacharacter not allowed: {bad!r}"
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError as exc:
-        return False, f"unparseable: {exc}"
-    if tokens[0] not in _ALLOWED_PROGRAMS:
-        return False, f"program not allowed: {tokens[0]!r}"
-    # Examine the subcommand verbs (positional args before flags)
-    verbs: list[str] = []
-    skip_value_for_flag = False
-    for t in tokens[1:]:
-        if skip_value_for_flag:
-            skip_value_for_flag = False
-            continue
-        if t.startswith("-"):
-            skip_value_for_flag = "=" not in t
-            continue
-        verbs.append(t)
-    verbs_str = " ".join(verbs)
-    if _FORBIDDEN_TOKEN.search(verbs_str):
-        return False, f"mutating verb in: {verbs_str!r}"
-    return True, "ok"
+def _az() -> str:
+    az = shutil.which("az")
+    if not az:
+        raise RuntimeError("az CLI not found on PATH.")
+    return az
 
 
-def _truncate(s: str, limit: int = 4000) -> str:
-    if len(s) <= limit:
-        return s
-    return s[:limit] + f"\n... [truncated {len(s) - limit} chars]"
+def _parse_dt(s: str) -> datetime:
+    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
 
 
-def run_command(command: str, timeout: float = 60.0) -> dict:
-    ok, reason = is_safe(command)
-    if not ok:
-        return {"command": command, "skipped": True, "reason": reason,
-                "exit_code": None, "stdout": "", "stderr": ""}
-    try:
-        proc = subprocess.run(
-            shlex.split(command),
-            capture_output=True, text=True, timeout=timeout, check=False,
-        )
-        return {
-            "command": command, "skipped": False,
-            "exit_code": proc.returncode,
-            "stdout": _truncate(proc.stdout),
-            "stderr": _truncate(proc.stderr),
-        }
-    except subprocess.TimeoutExpired:
-        return {"command": command, "skipped": True, "reason": "timeout",
-                "exit_code": None, "stdout": "", "stderr": ""}
-    except FileNotFoundError as exc:
-        return {"command": command, "skipped": True,
-                "reason": f"program not found: {exc}",
-                "exit_code": None, "stdout": "", "stderr": ""}
+def _fmt(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_activity(caller: str, start: str, end: str,
+                   buffer_minutes: float = 15.0) -> dict:
+    """Run `az monitor activity-log list` filtered by caller + window."""
+    s = _parse_dt(start) - timedelta(minutes=buffer_minutes)
+    e = _parse_dt(end) + timedelta(minutes=buffer_minutes)
+    cmd = [
+        _az(), "monitor", "activity-log", "list",
+        "--start-time", _fmt(s), "--end-time", _fmt(e),
+        "--caller", caller, "--max-events", "500",
+        "--query", _ACTIVITY_QUERY, "-o", "json",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=120, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"az activity-log: {proc.stderr.strip()}")
+    events = sorted(json.loads(proc.stdout or "[]"),
+                    key=lambda ev: ev.get("time") or "")
+    return {
+        "queried_window":  {"start": _fmt(s), "end": _fmt(e)},
+        "ticket_window":   {"start": start, "end": end},
+        "caller":          caller,
+        "buffer_minutes":  buffer_minutes,
+        "events":          events,
+    }
 
 
 # ---------------------------------------------------------------------------
-# 4. Verdict: send results back to gpt-5.4
+# Resource Graph
 # ---------------------------------------------------------------------------
 
-VERDICT_SYSTEM = """\
-You are an Azure change-validation auditor.
+_ARG_TABLES = {
+    "resources", "resourcecontainers", "policyresources",
+    "authorizationresources", "recoveryservicesresources",
+    "securityresources", "maintenanceresources", "healthresources",
+    "kubernetesconfigurationresources", "advisorresources",
+}
+MAX_ARG_QUERIES = 10
+MAX_ARG_ROWS = 100
 
-You receive:
-  - The original ticket JSON.
-  - The plan (summary + checks).
-  - The actual outputs from running each check's command (exit_code, stdout,
-    stderr, or skipped+reason).
+
+def run_arg(query: str, rows: int = MAX_ARG_ROWS) -> dict:
+    """Run one ARG query with light read-only safety checks."""
+    q = (query or "").strip().rstrip(";").strip()
+    if not q:
+        return {"query": query, "skipped": True, "reason": "empty", "rows": []}
+    if ";" in q:
+        return {"query": query, "skipped": True,
+                "reason": "multi-statement", "rows": []}
+    head = q.split("|", 1)[0].strip().split()[0].lower()
+    if head not in _ARG_TABLES:
+        return {"query": query, "skipped": True,
+                "reason": f"unknown table {head!r}", "rows": []}
+    if "| take " not in q.lower() and "|take " not in q.lower():
+        q += f" | take {rows}"
+    proc = subprocess.run(
+        [_az(), "graph", "query", "-q", q, "--first", str(rows), "-o", "json"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    if proc.returncode != 0:
+        return {"query": q, "skipped": True,
+                "reason": proc.stderr.strip()[:200], "rows": []}
+    try:
+        data = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        data = []
+    if isinstance(data, dict) and "data" in data:
+        data = data["data"]
+    return {"query": q, "skipped": False, "rows": data}
+
+
+def _quote(s: str) -> str:
+    return "'" + s.replace("'", "\\'") + "'"
+
+
+def candidate_rgs(ticket: dict, activity: dict) -> list[str]:
+    """Resource group names the validator should sweep.
+
+    Pulled from `cmdb_ci` (comma-separated) plus any `resourceGroup` field
+    appearing in the activity-log slice. The ARG inventory call later
+    filters this set down to the names that are actually resource groups,
+    so over-collection here is harmless.
+    """
+    out: set[str] = set()
+    for item in (ticket.get("cmdb_ci") or "").split(","):
+        item = item.strip().strip("`")
+        if item:
+            out.add(item)
+    for ev in activity.get("events", []):
+        rg = ev.get("resourceGroup")
+        if rg:
+            out.add(rg)
+    return sorted(out)
+
+
+def fetch_inventory(rgs: list[str]) -> dict:
+    """Confirm which candidates are real RGs and list every resource inside."""
+    if not rgs:
+        return {"candidate_rgs": [], "resource_groups": [], "resources": []}
+    name_list = ", ".join(_quote(n) for n in rgs)
+    rg_rows = run_arg(
+        f"ResourceContainers "
+        f"| where type =~ 'microsoft.resources/subscriptions/resourcegroups' "
+        f"  and name in~ ({name_list}) "
+        f"| project name, location, tags, id"
+    )["rows"]
+    confirmed = ", ".join(_quote(r["name"]) for r in rg_rows) if rg_rows else None
+    res_rows: list[dict] = []
+    if confirmed:
+        res_rows = run_arg(
+            f"Resources | where resourceGroup in~ ({confirmed}) "
+            f"| project name, type, resourceGroup, location, id",
+            rows=500,
+        )["rows"]
+    return {"candidate_rgs": rgs, "resource_groups": rg_rows,
+            "resources": res_rows}
+
+
+# ---------------------------------------------------------------------------
+# LLM
+# ---------------------------------------------------------------------------
+
+REPORT_PROMPT = """\
+You are an Azure change-validation auditor. You write a single Markdown
+report a non-developer change manager can sign off (or not).
+
+Inputs (in the user message):
+  - `ticket`: the ServiceNow change_request JSON.
+  - `activity`: Azure Activity Log events filtered by the requester for
+    the change window (with a small buffer on each side).
+  - `inventory`: the list of resources currently in the ticket's
+    candidate resource groups, plus the RG metadata.
+  - `arg_results` (only on a second pass): the results of read-only KQL
+    queries you previously requested.
 
 Output STRICT JSON:
 {
   "verdict": "PASS" | "PARTIAL" | "FAIL",
-  "summary": "1-3 sentences operator-facing.",
-  "checks": [
-    {
-      "title": "<from plan>",
-      "category": "<from plan>",
-      "status": "matched" | "missing" | "extra" | "warning" | "skipped",
-      "evidence": "Cite specific bytes from the command output. Be brief."
-    }
-  ]
+  "arg_queries": ["KQL", ...],
+  "report_markdown": "<the full Markdown report>"
 }
 
-Rules:
-  - PASS: every relevant check matched; no concerning extras.
-  - PARTIAL: some missing or unplanned activity, no security-impacting drift.
-  - FAIL: a planned change is missing, or unplanned security-impacting change.
-  - NEVER fabricate output. If a command was skipped or errored, mark
-    "skipped" or "warning" and explain.
+`arg_queries` is up to 5 read-only Azure Resource Graph queries you'd like
+the system to run before producing the final report. On the SECOND pass
+(when `arg_results` is present), `arg_queries` MUST be []. Each query
+must be a single Kusto statement, must start with one of `Resources`,
+`ResourceContainers`, `PolicyResources`, `AuthorizationResources`, must
+use `| project` to keep payload small, and must end with `| take <=100`.
+If you don't need any clarification, return [].
+
+`report_markdown` MUST contain, in this order:
+  - `# Change Validation Report — <ticket number>`
+  - `## Verdict` with PASS / PARTIAL / FAIL and a one-paragraph rationale.
+  - `## Executive summary` — 2-4 sentences for an exec or auditor.
+  - `## Ticket` — restate description and implementation plan in plain
+    English.
+  - `## Expected — promised AND done`
+       Paragraph + Markdown table of matched claims (status, claim,
+       evidence). Include resources + activity-log events that were the
+       expected effects of the ticket. Auto-generated children
+       (e.g. NIC backing a private endpoint) belong here, marked clearly.
+  - `## Missing — promised but not (fully) evidenced`
+       Paragraph + Markdown table. Distinguish *data-plane gaps*
+       (operations the control plane cannot see, e.g. blob container
+       creates) from *real omissions*.
+  - `## Extra — done but not declared in the ticket`
+       Paragraph + Markdown table. Distinguish *auto-generated children*
+       (acceptable side effects) from *unplanned changes* (a finding).
+  - `## Recommended actions for the change manager` — bulleted list,
+    most important first.
+  - `## Timing` — paragraph stating in/out-of-window counts and notes.
+  - `## Evidence` — three small Markdown tables: Activity Log events,
+    Inventory rows, ARG query results (if any).
+
+Style:
+  - Plain professional English; gloss any jargon on first use.
+  - Cite specific evidence: resource ids, operation names, timestamps,
+    ARG row fields.
+  - NEVER fabricate. If something is silent, say so.
+  - Standard Markdown only — no HTML, no emoji.
+  - Keep prose tight.
 """
 
 
-def render_verdict(ticket: dict, plan: dict, results: list[dict]) -> dict:
-    client, deployment = _openai_client()
-    payload = {
-        "ticket": ticket,
-        "plan": plan,
-        "results": [
-            {
-                "check": {
-                    "title": c.get("title"),
-                    "category": c.get("category"),
-                    "expected": c.get("expected"),
-                },
-                "result": r,
-            }
-            for c, r in zip(plan.get("checks", []), results)
-        ],
-    }
+def _client() -> tuple[AzureOpenAI, str]:
+    endpoint = os.environ["AZURE_OPENAI_ENDPOINT"]
+    deployment = os.environ["AZURE_OPENAI_DEPLOYMENT"]
+    token_provider = get_bearer_token_provider(
+        AzureCliCredential(),
+        "https://cognitiveservices.azure.com/.default",
+    )
+    return (
+        AzureOpenAI(
+            azure_endpoint=endpoint,
+            api_version=os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+            azure_ad_token_provider=token_provider,
+        ),
+        deployment,
+    )
+
+
+def ask_for_report(payload: dict) -> dict:
+    client, deployment = _client()
     response = client.chat.completions.create(
         model=deployment,
         messages=[
-            {"role": "system", "content": VERDICT_SYSTEM},
-            {"role": "user", "content": json.dumps(payload)},
+            {"role": "system", "content": REPORT_PROMPT},
+            {"role": "user",   "content": json.dumps(payload)},
         ],
         response_format={"type": "json_object"},
     )
     return json.loads(response.choices[0].message.content or "{}")
-
-
-# ---------------------------------------------------------------------------
-# Pretty-print
-# ---------------------------------------------------------------------------
-
-def print_plan(ticket: dict, plan: dict) -> None:
-    console.rule(f"[bold]{ticket['number']}[/bold] · {ticket['short_description']}")
-    console.print(f"requested_by: {ticket.get('requested_by','')}")
-    console.print(f"window:       {ticket.get('start_date','')}  ->  {ticket.get('end_date','')}\n")
-    console.print(Panel(plan.get("summary", ""), title="Plan summary", expand=False))
-    table = Table(show_lines=True)
-    table.add_column("#", justify="right")
-    table.add_column("category")
-    table.add_column("title")
-    table.add_column("command", overflow="fold")
-    for i, c in enumerate(plan.get("checks", []), 1):
-        table.add_row(str(i), c.get("category", ""), c.get("title", ""),
-                      f"[cyan]{c.get('command','')}[/cyan]")
-    console.print(table)
-
-
-def print_results(plan: dict, results: list[dict]) -> None:
-    table = Table(show_lines=True, title="Execution results")
-    table.add_column("#", justify="right")
-    table.add_column("title")
-    table.add_column("status")
-    table.add_column("output", overflow="fold")
-    for i, (c, r) in enumerate(zip(plan.get("checks", []), results), 1):
-        if r.get("skipped"):
-            status = f"[yellow]skipped[/yellow] ({r.get('reason','')})"
-            out = ""
-        elif r.get("exit_code") == 0:
-            status = "[green]ok[/green]"
-            out = r.get("stdout", "")[:400]
-        else:
-            status = f"[red]exit={r.get('exit_code')}[/red]"
-            out = (r.get("stderr") or r.get("stdout", ""))[:400]
-        table.add_row(str(i), c.get("title", ""), status, out)
-    console.print(table)
-
-
-def print_verdict(verdict: dict) -> None:
-    color = {"PASS": "green", "PARTIAL": "yellow", "FAIL": "red"}.get(
-        verdict.get("verdict", ""), "white"
-    )
-    console.print()
-    console.print(Panel(
-        f"[bold {color}]{verdict.get('verdict','UNKNOWN')}[/bold {color}]\n\n"
-        f"{verdict.get('summary','')}",
-        title="Verdict", expand=False,
-    ))
-    table = Table(show_lines=True, title="Findings")
-    table.add_column("status")
-    table.add_column("category")
-    table.add_column("title")
-    table.add_column("evidence", overflow="fold")
-    sc = {
-        "matched": "green", "missing": "red", "extra": "yellow",
-        "warning": "magenta", "skipped": "dim",
-    }
-    for f in verdict.get("checks", []):
-        s = f.get("status", "")
-        table.add_row(
-            f"[{sc.get(s,'white')}]{s}[/{sc.get(s,'white')}]",
-            f.get("category", ""),
-            f.get("title", ""),
-            f.get("evidence", ""),
-        )
-    console.print(table)
 
 
 # ---------------------------------------------------------------------------
@@ -343,45 +311,93 @@ def print_verdict(verdict: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Plan, execute, and verdict an Azure change validation.")
+    """Fetch ticket → activity → inventory → LLM-written Markdown report."""
+    p = argparse.ArgumentParser(
+        description="Reconcile a ServiceNow change against Azure activity."
+    )
     p.add_argument("number", help="ServiceNow change number, e.g. CHG0030001")
-    p.add_argument("--plan-only", action="store_true",
-                   help="Print the plan and exit; do not execute.")
-    p.add_argument("--dry-run", action="store_true",
-                   help="Print plan + safety verdict per command; do not execute.")
+    p.add_argument("--buffer-minutes", type=float, default=15.0)
+    p.add_argument("--report-dir", default="reports")
+    p.add_argument("--no-clarify", action="store_true",
+                   help="Skip the optional ARG clarification round.")
+    add_source_arg(p)
     args = p.parse_args()
 
+    sn = resolve_servicenow(args.source)
+    console.print(
+        f"[dim]ServiceNow source: [bold]{sn.source}[/bold] → {sn.base_url}[/dim]"
+    )
+
     try:
-        ticket = fetch_ticket(args.number)
-    except httpx.HTTPStatusError as exc:
-        console.print(f"[red]ServiceNow:[/red] {exc.response.status_code} {exc.response.text}")
+        ticket = fetch_ticket(args.number, sn)
+    except (httpx.HTTPStatusError, RuntimeError) as exc:
+        console.print(f"[red]ServiceNow:[/red] {exc}")
         return 1
 
-    plan = plan_validation(ticket)
-    print_plan(ticket, plan)
+    console.rule(f"[bold]{ticket['number']}[/bold] · {ticket.get('short_description','')}")
 
-    if args.plan_only:
-        return 0
+    caller = ticket.get("sys_created_by") or ticket.get("requested_by", "")
+    if not caller:
+        console.print("[red]Ticket has no sys_created_by/requested_by.[/red]")
+        return 1
 
-    if args.dry_run:
-        for i, c in enumerate(plan.get("checks", []), 1):
-            ok, reason = is_safe(c.get("command", ""))
-            tag = "[green]safe[/green]" if ok else f"[red]blocked[/red] ({reason})"
-            console.print(f"  {i}. {tag}  {c.get('command','')}")
-        return 0
+    try:
+        activity = fetch_activity(
+            caller, ticket["start_date"], ticket["end_date"],
+            buffer_minutes=args.buffer_minutes,
+        )
+    except RuntimeError as exc:
+        console.print(f"[red]Activity log fetch failed:[/red] {exc}")
+        return 1
+    console.print(
+        f"Activity log: [bold]{len(activity['events'])}[/bold] event(s) "
+        f"for [bold]{caller}[/bold] in {activity['queried_window']['start']}"
+        f" → {activity['queried_window']['end']}"
+    )
 
-    console.print("\n[bold]Executing checks…[/bold]")
-    results: list[dict] = []
-    for i, c in enumerate(plan.get("checks", []), 1):
-        cmd = c.get("command", "")
-        console.print(f"  [{i}/{len(plan['checks'])}] {cmd}")
-        results.append(run_command(cmd))
+    rgs = candidate_rgs(ticket, activity)
+    inventory = fetch_inventory(rgs)
+    console.print(
+        f"Inventory: [bold]{len(inventory['resources'])}[/bold] resource(s) "
+        f"across [bold]{len(inventory['resource_groups'])}[/bold] confirmed RG(s)"
+        f" (candidates: {rgs or '[]'})"
+    )
 
-    print_results(plan, results)
+    payload: dict = {"ticket": ticket, "activity": activity, "inventory": inventory}
+    console.print("\n[bold]Asking gpt-5.4 to draft the report…[/bold]")
+    result = ask_for_report(payload)
 
-    console.print("\n[bold]Asking gpt-5.4 for the verdict…[/bold]")
-    verdict = render_verdict(ticket, plan, results)
-    print_verdict(verdict)
+    queries = (result.get("arg_queries") or [])[:MAX_ARG_QUERIES]
+    if queries and not args.no_clarify:
+        console.print(
+            f"[bold]Running {len(queries)} Resource Graph follow-up "
+            f"quer{'y' if len(queries)==1 else 'ies'}…[/bold]"
+        )
+        arg_results = []
+        for q in queries:
+            console.print(f"  [cyan]{q}[/cyan]")
+            arg_results.append(run_arg(q))
+        payload["arg_results"] = arg_results
+        console.print("[bold]Asking gpt-5.4 for the final report…[/bold]")
+        result = ask_for_report(payload)
+
+    md = result.get("report_markdown", "").strip()
+    verdict = result.get("verdict", "UNKNOWN")
+    color = {"PASS": "green", "PARTIAL": "yellow", "FAIL": "red"}.get(verdict, "white")
+
+    console.print()
+    console.print(Panel(
+        f"[bold {color}]{verdict}[/bold {color}]",
+        title="Verdict", expand=False,
+    ))
+    if md:
+        console.print(Markdown(md))
+
+    Path(args.report_dir).mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = Path(args.report_dir) / f"{ticket['number']}-{ts}.md"
+    path.write_text(md, encoding="utf-8")
+    console.print(f"\nReport saved to [bold]{path}[/bold]")
     return 0
 
 

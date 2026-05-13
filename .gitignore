@@ -6,3 +6,7 @@ __pycache__/
 *.egg-info/
 .DS_Store
 .vscode/
+
+# Generated audit reports — one per validator run, contains real
+# subscription / Activity Log data. Keep local.
+reports/
